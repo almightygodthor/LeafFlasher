@@ -18,7 +18,9 @@ enum class FeatureInfoKey {
     ADB_SIDELOAD,
     COMMAND_RUNNER,
     SET_ACTIVE_SLOT,
-    FORMAT_DATA
+    FORMAT_DATA,
+    FLASH_MODE_STRATEGY,
+    OPLUS_MTK_TOOLS
 }
 
 data class FeatureInfoSpec(
@@ -165,6 +167,24 @@ object FeatureGuideCatalog {
             whenToUse = "Use when clearing encryption or doing a fresh reset after bootloader unlock.",
             tip = "Runs immediately when tapped and cannot be undone.",
             isCaution = true
+        )
+
+        FeatureInfoKey.FLASH_MODE_STRATEGY -> FeatureInfoSpec(
+            key = FeatureInfoKey.FLASH_MODE_STRATEGY,
+            title = "Bootloader vs Fastbootd Style",
+            icon = Icons.Default.Bolt,
+            whatItDoes = "Controls how Leaf switches between Bootloader (fastboot) and userspace Fastbootd for OPLUS / Realme MTK devices.",
+            whenToUse = "Auto works for almost everyone. Pick Fastbootd Only if your Realme MTK bootloader restricts flashing and you entered Fastbootd from Recovery.",
+            tip = "OPLUS my_* dynamic partitions (my_product, my_stock, my_bigball, etc.) always flash inside Fastbootd."
+        )
+
+        FeatureInfoKey.OPLUS_MTK_TOOLS -> FeatureInfoSpec(
+            key = FeatureInfoKey.OPLUS_MTK_TOOLS,
+            title = "Realme / OPLUS MTK Toolkit",
+            icon = Icons.Default.Tune,
+            whatItDoes = "Probe Device reads live partition tables, slot layout, and download limits via getvar all. Clean Opp Super cancels Virtual A/B snapshots and removes inactive-slot logical partitions.",
+            whenToUse = "Use Probe Device before flashing to check Bootloader vs Fastbootd partition visibility, or Clean Opp Super in Fastbootd when switching between RealmeUI and AOSP.",
+            tip = "Deleting inactive-slot my_* partitions frees 1–3 GB inside super so dynamic flashes don't run out of space."
         )
     }
 

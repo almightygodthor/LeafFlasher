@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -116,8 +117,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _postFlashRebootTarget = MutableStateFlow("system") // "system", "bootloader"
     val postFlashRebootTarget: StateFlow<String> = _postFlashRebootTarget.asStateFlow()
 
+    private val _flashModeStrategy = MutableStateFlow(FlashModeStrategy.AUTO)
+    val flashModeStrategy: StateFlow<FlashModeStrategy> = _flashModeStrategy.asStateFlow()
+
+    private val _isDeviceToolBusy = MutableStateFlow(false)
+    val isDeviceToolBusy: StateFlow<Boolean> = _isDeviceToolBusy.asStateFlow()
+
     private val _partitionOverrides = MutableStateFlow<List<PartitionFileOverride>>(emptyList())
     val partitionOverrides: StateFlow<List<PartitionFileOverride>> = _partitionOverrides.asStateFlow()
+
+    val detectedProfileLabel: StateFlow<String?> = combine(deviceInfo, _extractedPartitions) { info, parts ->
+        OplusMtkProfile.detectDeviceProfileLabel(info, parts.map { it.stem })
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _zipProgress = MutableStateFlow(ZipExtractionProgress())
     val zipProgress: StateFlow<ZipExtractionProgress> = _zipProgress.asStateFlow()
@@ -289,15 +300,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setFlashModeStrategy(strategy: FlashModeStrategy) {
+        _flashModeStrategy.value = strategy
+    }
+
     fun getSuggestedPartitionTargets(): List<String> {
         val defaults = listOf(
-            "super_empty", "lk", "boot", "init_boot", "vendor_boot", "dtbo",
-            "vbmeta", "vbmeta_system", "vbmeta_vendor", "preloader", "logo",
-            "modem", "tee", "scp", "sspm", "spmfw", "gz", "dpm", "mcupm",
-            "mcf_ota", "apusys", "ccu", "gpueb", "vcp", "pi_img",
+            "super_empty", "super",
+            "boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "recovery", "dtbo",
+            "vbmeta", "vbmeta_system", "vbmeta_vendor", "vbmeta_odm",
+            "lk", "lk2", "preloader", "logo", "splash", "oplusstanvbk", "oplus_sec",
+            "md1img", "modem", "tee", "scp", "sspm", "spmfw", "gz", "dpm", "mcupm",
+            "mcf_ota", "apusys", "ccu", "gpueb", "vcp", "pi_img", "mvpu_algo", "audio_dsp",
+            "cam_vpu1", "cam_vpu2", "cam_vpu3",
             "connsys_bt", "connsys_gnss", "connsys_wifi",
+            "my_product", "my_stock", "my_heytap", "my_preload", "my_bigball",
+            "my_region", "my_manifest", "my_engineering", "my_carrier", "my_company", "my_version",
             "odm_dlkm", "odm", "vendor_dlkm", "product", "vendor",
-            "system_dlkm", "system_ext", "system", "super", "recovery"
+            "system_dlkm", "system_ext", "system"
         )
         val loadedStems = mutableListOf<String>()
         for (img in basePartitionImages) {
@@ -766,8 +786,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             isFilePresent = true
                         )
                     )
+                } else if (stem in OplusMtkProfile.KNOWN_UNSLOTTED_STEMS) {
+                    val insertPos = mutable.indexOfFirst { it.type == TaskType.REBOOT_FASTBOOT }
+                        .let { if (it >= 0) it else mutable.indexOfFirst { t -> t.type == TaskType.FLASH && t.phase != FlashingPhase.FIRMWARE_BOOTLOADER } }
+                        .let { if (it >= 0) it else mutable.size }
+                    mutable.add(
+                        insertPos,
+                        FlashTask(
+                            id = 0,
+                            type = TaskType.FLASH,
+                            rawCommandLine = "fastboot flash $stem ${ov.fileName}",
+                            partition = stem,
+                            fileName = ov.fileName,
+                            fileUri = ov.uri,
+                            fileSize = ov.fileSize,
+                            phase = FlashingPhase.FIRMWARE_BOOTLOADER,
+                            isFilePresent = true
+                        )
+                    )
                 } else {
-                    val targetSlots = if (stem == "preloader") listOf("a") else slotsToFlash
+                    val targetSlots = if (stem == "preloader") listOf(activeLogicalSlot) else slotsToFlash
                     val insertPos = mutable.indexOfFirst { it.type == TaskType.REBOOT_FASTBOOT }
                         .let { if (it >= 0) it else mutable.indexOfFirst { t -> t.type == TaskType.FLASH && t.phase != FlashingPhase.FIRMWARE_BOOTLOADER } }
                         .let { if (it >= 0) it else mutable.size }
@@ -1202,9 +1240,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isLogExpanded.value = true
         val wipeLabel = if (_wipeDataEnabled.value) "Clean Flash (Wipe Data)" else "Dirty Flash (Keep Data)"
         val avbLabel = if (_disableVbmetaVerity.value) "Disabled (Port ROM)" else "Default (Verified)"
-        flashExecutor.addLog("Plan: $wipeLabel • Slot ${_selectedRomSlot.value.uppercase()} • dm-verity: $avbLabel")
+        val modeLabel = _flashModeStrategy.value.shortLabel
+        flashExecutor.addLog("Plan: $wipeLabel • Slot ${_selectedRomSlot.value.uppercase()} • Mode: $modeLabel • dm-verity: $avbLabel")
         val tasks = _parsedTasks.value
-        flashExecutor.executeTasks(tasks, viewModelScope) { success ->
+        flashExecutor.executeTasks(tasks, viewModelScope, _flashModeStrategy.value) { success ->
             if (success) {
                 RomZipExtractor.cleanupExtractedDirectory(context)
                 File(context.cacheDir, "custom_overrides_backup").deleteRecursively()
@@ -1493,14 +1532,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                if (OplusMtkProfile.isProtectedPartition(partitionStem)) {
+                    flashExecutor.addLog("Note: $partitionStem is a protected device calibration/reserve partition — proceed carefully")
+                }
+
+                // Probe live fastboot variables (supports OPLUS my_*, slot checks & fastbootd-exposed images)
+                val initialProbe = FastbootCapabilities.probeDevice(activeDevice)
+
                 // Switch Bootloader -> Fastbootd automatically if flashing a logical dynamic partition
-                val isLogicalTarget = FlashExecutor.isLogicalPartitionTarget(partitionStem)
+                val isMonolithicSuper = partitionStem == "super"
+                val isLogicalTarget = !isMonolithicSuper && (
+                    initialProbe.isLogical(partitionStem)
+                        ?: FlashExecutor.isLogicalPartitionTarget(partitionStem)
+                )
                 val useFastbootd = if (!isLogicalTarget) {
                     false
                 } else if (usbManager.modeFlow.value == FastbootMode.FASTBOOTD) {
                     true
                 } else {
-                    val detected = FastbootCapabilities.supportsDynamicPartitions(activeDevice)
+                    val detected = initialProbe.supportsDynamicPartitions
+                        ?: FastbootCapabilities.supportsDynamicPartitions(activeDevice)
                     if (detected == false) {
                         flashExecutor.addLog(
                             "Legacy partition layout detected — flashing $partitionStem in bootloader"
@@ -1508,6 +1559,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     detected != false
                 }
+                var activeProbe = initialProbe
                 if (isLogicalTarget && useFastbootd && usbManager.modeFlow.value == FastbootMode.BOOTLOADER) {
                     _singlePartitionStatusText.value = "Rebooting to Fastbootd..."
                     flashExecutor.addLog("Rebooting to Fastbootd...")
@@ -1519,11 +1571,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         return@launch
                     }
                     activeDevice = fdDev
+                    activeProbe = FastbootCapabilities.probeDevice(activeDevice)
                     flashExecutor.addLog("✓ Connected to Fastbootd")
                 }
 
                 // Resolve current active slot target automatically
-                val currentSlot = usbManager.deviceInfoFlow.value?.currentSlot
+                val currentSlot = (activeProbe.activeSlot
+                    ?: usbManager.deviceInfoFlow.value?.currentSlot)
                     ?.takeIf { it.equals("a", true) || it.equals("b", true) }
                     ?.lowercase()
                     ?: activeDevice.getVariable("current-slot")
@@ -1532,10 +1586,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val targetPart: String
                 var fallbackPart: String? = null
-                if (partitionStem == "super" || rawPartition.endsWith("_a", true) || rawPartition.endsWith("_b", true)) {
+                if (isMonolithicSuper || rawPartition.endsWith("_a", true) || rawPartition.endsWith("_b", true)) {
                     targetPart = rawPartition.lowercase()
                 } else {
-                    val hasSlotResp = activeDevice.getVariable("has-slot:$partitionStem")?.lowercase()
+                    val hasSlotProbed = activeProbe.hasSlot(partitionStem)
+                    val hasSlotResp = when (hasSlotProbed) {
+                        true -> "yes"
+                        false -> "no"
+                        null -> activeDevice.getVariable("has-slot:$partitionStem")?.lowercase()
+                    }
                     when {
                         hasSlotResp == "yes" -> {
                             val slot = currentSlot ?: "a"
@@ -1559,9 +1618,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _singlePartitionStatusText.value = "Flashing $activeTarget..."
                 flashExecutor.addLog("Flashing $activeTarget...")
 
+                suspend fun deleteOppositeLogicalInSingleFlash(oppSlot: String) {
+                    val targets = linkedSetOf<String>()
+                    OplusMtkProfile.KNOWN_LOGICAL_STEMS.forEach { targets.add("${it}_$oppSlot") }
+                    activeProbe.logicalPartitions
+                        .filter { it.endsWith("_$oppSlot", ignoreCase = true) }
+                        .forEach { targets.add(it.lowercase()) }
+                    for (t in targets) {
+                        activeDevice.sendCommand("delete-logical-partition:$t")
+                    }
+                }
+
                 suspend fun prepareAndFlash(partName: String): FastbootResponse {
-                    val logicalTarget = useFastbootd && FlashExecutor.isLogicalPartitionTarget(partName)
+                    val logicalTarget = useFastbootd && !isMonolithicSuper &&
+                        (activeProbe.isLogical(partName) ?: FlashExecutor.isLogicalPartitionTarget(partName))
                     var targetPartSize = fileSize
+                    if (isMonolithicSuper && activeDevice.currentMode == FastbootMode.FASTBOOTD) {
+                        activeDevice.sendCommand("snapshot-update:cancel")
+                    }
                     if (logicalTarget) {
                         activeDevice.sendCommand("snapshot-update:cancel")
                         val headerBytes = ByteArray(28)
@@ -1591,9 +1665,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     val cPayload = createResp.payload.lowercase()
                                     if (cPayload.contains("no space") || cPayload.contains("not enough space")) {
                                         val oppSlot = if (partName.endsWith("_a")) "b" else "a"
-                                        for (stem in listOf("product", "system_ext", "system", "vendor", "vendor_dlkm", "odm_dlkm", "odm")) {
-                                            activeDevice.sendCommand("delete-logical-partition:${stem}_$oppSlot")
-                                        }
+                                        deleteOppositeLogicalInSingleFlash(oppSlot)
                                         createResp = activeDevice.sendCommand("create-logical-partition:$partName:$targetPartSize")
                                     }
                                 }
@@ -1602,9 +1674,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             } else if (payload.contains("no space") || payload.contains("not enough space")) {
                                 val oppSlot = if (partName.endsWith("_a")) "b" else "a"
-                                for (stem in listOf("product", "system_ext", "system", "vendor", "vendor_dlkm", "odm_dlkm", "odm")) {
-                                    activeDevice.sendCommand("delete-logical-partition:${stem}_$oppSlot")
-                                }
+                                deleteOppositeLogicalInSingleFlash(oppSlot)
                                 resizeResp = activeDevice.sendCommand("resize-logical-partition:$partName:$targetPartSize")
                                 if (!resizeResp.isSuccess) {
                                     activeDevice.sendCommand("delete-logical-partition:$partName")
@@ -1669,9 +1739,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     if (noSpaceFailure) {
                         val oppSlot = if (partName.endsWith("_a")) "b" else "a"
-                        for (stem in listOf("product", "system_ext", "system", "vendor", "vendor_dlkm", "odm_dlkm", "odm")) {
-                            activeDevice.sendCommand("delete-logical-partition:${stem}_$oppSlot")
-                        }
+                        deleteOppositeLogicalInSingleFlash(oppSlot)
                         activeDevice.sendCommand("resize-logical-partition:$partName:$targetPartSize")
                     }
 
@@ -2063,6 +2131,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 usbManager.refreshDeviceInfo()
             } else {
                 flashExecutor.addLog("✗ Slot switch failed: ${resp.payload}")
+            }
+        }
+    }
+
+    fun inspectConnectedDevicePartitions() {
+        if (_isDeviceToolBusy.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val dev = requireFastbootDevice("Device probe") ?: return@launch
+            _isDeviceToolBusy.value = true
+            _isLogExpanded.value = true
+            try {
+                flashExecutor.addLog("> fastboot getvar all (probing partition layout...)")
+                val info = usbManager.refreshDeviceInfo() ?: dev.fetchDeviceInfo()
+                val probe = FastbootCapabilities.probeDevice(dev)
+                val label = OplusMtkProfile.detectDeviceProfileLabel(info) ?: "Standard Fastboot"
+                val modeStr = if (info.isUserspace || dev.currentMode == FastbootMode.FASTBOOTD) "Fastbootd" else "Bootloader"
+                val maxDlStr = if (probe.maxDownloadSize > 0L) formatBytes(probe.maxDownloadSize) else if (info.maxDownloadSize > 0L) formatBytes(info.maxDownloadSize) else "Unknown"
+                val unlockStr = when (info.isUnlocked) {
+                    true -> "Unlocked"
+                    false -> "Locked"
+                    null -> "Unknown"
+                }
+                flashExecutor.addLog("✓ $label • $modeStr • Slot ${info.currentSlot.uppercase()} • $unlockStr • Max DL: $maxDlStr")
+                if (!probe.superPartitionName.isNullOrBlank() || probe.supportsDynamicPartitions == true) {
+                    val superLabel = probe.superPartitionName ?: "super"
+                    val oplusLogical = probe.logicalPartitions.filter { OplusMtkProfile.isOplusLogicalStem(it) }.sorted()
+                    flashExecutor.addLog("✓ Dynamic ($superLabel): ${probe.logicalPartitions.size} logical, ${probe.physicalPartitions.size} physical partitions")
+                    if (oplusLogical.isNotEmpty()) {
+                        flashExecutor.addLog("✓ OPLUS my_* logical (${oplusLogical.size}): ${oplusLogical.joinToString(", ")}")
+                    }
+                } else {
+                    flashExecutor.addLog("✓ Physical partitions exposed: ${probe.physicalPartitions.size}")
+                }
+            } catch (e: Exception) {
+                flashExecutor.addLog("✗ Device probe failed: ${e.message}")
+            } finally {
+                _isDeviceToolBusy.value = false
+            }
+        }
+    }
+
+    fun cleanupOplusSuperPartitions() {
+        if (_isDeviceToolBusy.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val dev = requireFastbootDevice("Super cleanup") ?: return@launch
+            _isDeviceToolBusy.value = true
+            _isLogExpanded.value = true
+            try {
+                if (dev.currentMode != FastbootMode.FASTBOOTD) {
+                    flashExecutor.addLog("Note: Super cleanup runs in Fastbootd — tap Fastbootd tile above first")
+                    return@launch
+                }
+                flashExecutor.addLog("Cancelling snapshots & cleaning inactive super slot...")
+                dev.sendCommand("snapshot-update:cancel")
+                val probe = FastbootCapabilities.probeDevice(dev)
+                val activeSlot = probe.activeSlot
+                    ?: usbManager.deviceInfoFlow.value?.currentSlot
+                        ?.lowercase()
+                        ?.takeIf { it == "a" || it == "b" }
+                    ?: "a"
+                val oppSlot = if (activeSlot == "a") "b" else "a"
+
+                val targets = linkedSetOf<String>()
+                OplusMtkProfile.KNOWN_LOGICAL_STEMS.forEach { targets.add("${it}_$oppSlot") }
+                probe.logicalPartitions
+                    .filter { it.endsWith("_$oppSlot", ignoreCase = true) }
+                    .forEach { targets.add(it.lowercase()) }
+
+                var deleted = 0
+                for (part in targets) {
+                    val r = dev.sendCommand("delete-logical-partition:$part")
+                    if (r.isSuccess) deleted++
+                }
+                flashExecutor.addLog("✓ Super cleanup done (removed $deleted inactive slot _$oppSlot partition(s))")
+            } catch (e: Exception) {
+                flashExecutor.addLog("✗ Super cleanup error: ${e.message}")
+            } finally {
+                _isDeviceToolBusy.value = false
             }
         }
     }

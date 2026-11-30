@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.sid_imp.leaf.fastboot.FastbootMode
+import com.sid_imp.leaf.fastboot.OplusMtkProfile
 import com.sid_imp.leaf.script.ZipPartitionEntry
 import com.sid_imp.leaf.ui.FeatureInfoKey
 import com.sid_imp.leaf.ui.MainViewModel
@@ -134,12 +135,28 @@ fun PartitionFlasherScreen(
 
     val isVbmeta = partitionName.lowercase().startsWith("vbmeta")
     val isDeviceReady = fastbootMode == FastbootMode.BOOTLOADER || fastbootMode == FastbootMode.FASTBOOTD
+    val isProtectedTarget = OplusMtkProfile.isProtectedPartition(partitionName)
+    val isOplusLogical = OplusMtkProfile.isOplusLogicalStem(partitionName)
+    val isAnyLogical = OplusMtkProfile.isKnownLogicalStem(partitionName)
+    val isUnslottedKnown = partitionName.lowercase() in OplusMtkProfile.KNOWN_UNSLOTTED_STEMS
     val slotLabel = when {
-        partitionName.equals("super_empty", ignoreCase = true) -> "Wipe Super"
-        partitionName.equals("super", ignoreCase = true) -> "Direct Super"
+        partitionName.equals("super_empty", ignoreCase = true) -> "Wipe Super • FastbootD"
+        partitionName.equals("super", ignoreCase = true) -> "Direct Super • Bootloader / FastbootD"
+        isProtectedTarget -> "⚠ Protected Calibration / Reserve Partition"
+        isOplusLogical -> {
+            val s = deviceInfo?.currentSlot?.takeIf { it.equals("a", true) || it.equals("b", true) }?.uppercase()
+            val slotTxt = if (s != null) "Slot $s" else "Active Slot"
+            "$slotTxt • FastbootD (OPLUS Logical)"
+        }
+        isAnyLogical -> {
+            val s = deviceInfo?.currentSlot?.takeIf { it.equals("a", true) || it.equals("b", true) }?.uppercase()
+            val slotTxt = if (s != null) "Slot $s" else "Active Slot"
+            "$slotTxt • FastbootD (Logical)"
+        }
+        isUnslottedKnown -> "Unslotted • Bootloader (Fastboot)"
         else -> {
             val s = deviceInfo?.currentSlot?.takeIf { it.equals("a", true) || it.equals("b", true) }?.uppercase()
-            if (s != null) "Active Slot $s" else "Current Active Slot"
+            if (s != null) "Active Slot $s • Bootloader / FastbootD" else "Current Active Slot"
         }
     }
 
@@ -341,7 +358,7 @@ fun PartitionFlasherScreen(
                                             fontFamily = IosRoundedFontFamily,
                                             fontSize = metrics.captionSp.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = OneUiMint,
+                                            color = if (isProtectedTarget) OneUiDangerRed else if (isAnyLogical) OneUiCyan else OneUiMint,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )

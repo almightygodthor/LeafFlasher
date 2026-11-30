@@ -46,8 +46,10 @@ fun DeviceControlScreen(
 ) {
     val isLogExpanded by viewModel.isLogExpanded.collectAsState()
     val isFormattingData by viewModel.isFormattingData.collectAsState()
+    val isDeviceToolBusy by viewModel.isDeviceToolBusy.collectAsState()
     val fastbootMode by viewModel.fastbootMode.collectAsState()
     val deviceInfo by viewModel.deviceInfo.collectAsState()
+    val detectedProfileLabel by viewModel.detectedProfileLabel.collectAsState()
 
     var customCommand by remember { mutableStateOf("") }
     var activeFeatureInfo by remember { mutableStateOf<Pair<FeatureInfoKey, Rect?>?>(null) }
@@ -346,6 +348,82 @@ fun DeviceControlScreen(
                             )
                         }
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(sectionGap))
+
+            // 3b. Realme / OPLUS MTK Toolkit Card (Live getvar all probe + super slot cleanup)
+            OneUiCard(
+                contentPadding = PaddingValues(metrics.cardPaddingDp.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Layers,
+                            contentDescription = null,
+                            tint = OneUiCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "OPLUS / MTK Tools",
+                                fontFamily = IosRoundedFontFamily,
+                                color = OneUiTextPrimary,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = metrics.cardTitleSp.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = detectedProfileLabel ?: "Live partition probe & super cleanup",
+                                fontFamily = IosRoundedFontFamily,
+                                color = OneUiCyan,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = metrics.microSp.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OneUiInfoButton(
+                        onClick = { bounds -> activeFeatureInfo = FeatureInfoKey.OPLUS_MTK_TOOLS to bounds }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OneUiRebootTile(
+                        title = if (isDeviceToolBusy) "Probing..." else "Probe Partitions",
+                        icon = Icons.Default.Search,
+                        onClick = { if (!isDeviceToolBusy) viewModel.inspectConnectedDevicePartitions() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    OneUiRebootTile(
+                        title = "Clean Opp Super",
+                        icon = Icons.Default.CleaningServices,
+                        onClick = { if (!isDeviceToolBusy) viewModel.cleanupOplusSuperPartitions() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
                 }
             }
 

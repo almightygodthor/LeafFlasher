@@ -42,6 +42,7 @@ private fun extractorCategoryColors(category: String): Pair<Color, Color> {
         "Core" -> OneUiActiveSurface to OneUiEmerald
         "Logical" -> OneUiCyanSurface to OneUiCyan
         "VBMeta", "Super Wipe" -> OneUiAmberSurface to OneUiAmber
+        "Protected" -> OneUiDangerSurface to OneUiDangerRed
         "Firmware" -> Color(0xFF172D23) to OneUiMint
         else -> OneUiTrack to OneUiTextSecondary
     }
@@ -76,7 +77,7 @@ fun ZipPartitionExtractorDialog(
     val categories = remember(partitions) {
         buildList {
             add("All" to "All (${partitions.size})")
-            listOf("Core", "VBMeta", "Firmware", "Logical", "Super Wipe", "Extra").forEach { cat ->
+            listOf("Core", "VBMeta", "Firmware", "Logical", "Super Wipe", "Protected", "Extra").forEach { cat ->
                 val count = partitions.count { it.category == cat }
                 if (count > 0) add(cat to "$cat ($count)")
             }

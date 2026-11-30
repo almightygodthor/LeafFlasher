@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sid_imp.leaf.fastboot.DeviceInfo
 import com.sid_imp.leaf.fastboot.FastbootMode
+import com.sid_imp.leaf.fastboot.OplusMtkProfile
 import com.sid_imp.leaf.ui.theme.*
 
 @Composable
@@ -93,10 +94,11 @@ fun DeviceStatusCard(
             val slotSuffix = deviceInfo?.currentSlot?.takeIf {
                 it.equals("a", true) || it.equals("b", true)
             }?.uppercase()?.let { " • Slot $it" } ?: ""
+            val profileTag = OplusMtkProfile.detectDeviceProfileLabel(deviceInfo)?.let { " • $it" } ?: ""
             if (deviceInfo != null && deviceInfo.productName != "Unknown") {
-                "${deviceInfo.productName}$slotSuffix"
+                "${deviceInfo.productName}$slotSuffix$profileTag"
             } else {
-                "Connected over USB OTG$slotSuffix"
+                "Connected over USB OTG$slotSuffix$profileTag"
             }
         }
         FastbootMode.ADB_SIDELOAD -> {

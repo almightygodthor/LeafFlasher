@@ -19,24 +19,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sid_imp.leaf.fastboot.FlashModeStrategy
 import com.sid_imp.leaf.ui.theme.*
 
 @Composable
-fun SlotSegmentedToggle(
-    selectedSlot: String, // "a", "b", "both"
-    onSlotSelected: (String) -> Unit,
+fun <T> OneUiSegmentedPillToggle(
+    options: List<Pair<T, String>>,
+    selectedOption: T,
+    onOptionSelected: (T) -> Unit,
     modifier: Modifier = Modifier,
-    fullLabels: Boolean = true
+    activeColor: androidx.compose.ui.graphics.Color = OneUiEmerald,
+    activeTextColor: androidx.compose.ui.graphics.Color = OneUiEmeraldDeep
 ) {
     val metrics = LocalLeafUiMetrics.current
     val toggleHeight = (metrics.actionPillMinHeightDp - 2f).coerceIn(40f, 52f).dp
-    val options = listOf(
-        "a" to if (fullLabels) "Slot A" else "A",
-        "b" to if (fullLabels) "Slot B" else "B",
-        "both" to "A + B"
-    )
-    val selectedIndex = options.indexOfFirst { it.first.equals(selectedSlot, ignoreCase = true) }
-        .coerceAtLeast(0)
+    val selectedIndex = options.indexOfFirst { it.first == selectedOption }.coerceAtLeast(0)
 
     BoxWithConstraints(
         modifier = modifier
@@ -46,14 +43,14 @@ fun SlotSegmentedToggle(
             .background(OneUiTerminalBg)
             .padding(4.dp)
     ) {
-        val segmentWidth = maxWidth / options.size
+        val segmentWidth = maxWidth / options.size.coerceAtLeast(1)
         val indicatorOffset by animateDpAsState(
             targetValue = segmentWidth * selectedIndex,
             animationSpec = spring(
                 dampingRatio = Spring.DampingRatioLowBouncy,
                 stiffness = Spring.StiffnessMedium
             ),
-            label = "slotSliderOffset"
+            label = "segmentedPillOffset"
         )
 
         Box(
@@ -62,7 +59,7 @@ fun SlotSegmentedToggle(
                 .width(segmentWidth)
                 .fillMaxHeight()
                 .clip(CircleShape)
-                .background(OneUiEmerald)
+                .background(activeColor)
         )
 
         Row(
@@ -72,9 +69,9 @@ fun SlotSegmentedToggle(
             options.forEachIndexed { idx, (key, label) ->
                 val isSelected = idx == selectedIndex
                 val pillText by animateColorAsState(
-                    targetValue = if (isSelected) OneUiEmeraldDeep else OneUiTextSecondary,
+                    targetValue = if (isSelected) activeTextColor else OneUiTextSecondary,
                     animationSpec = tween(160),
-                    label = "oneUiSlotPillText"
+                    label = "segmentedPillText"
                 )
 
                 Box(
@@ -82,7 +79,7 @@ fun SlotSegmentedToggle(
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(CircleShape)
-                        .oneUiBounceClick(pressedScale = 0.95f) { onSlotSelected(key) },
+                        .oneUiBounceClick(pressedScale = 0.95f) { onOptionSelected(key) },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -100,4 +97,46 @@ fun SlotSegmentedToggle(
             }
         }
     }
+}
+
+@Composable
+fun SlotSegmentedToggle(
+    selectedSlot: String, // "a", "b", "both"
+    onSlotSelected: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    fullLabels: Boolean = true
+) {
+    val options = listOf(
+        "a" to if (fullLabels) "Slot A" else "A",
+        "b" to if (fullLabels) "Slot B" else "B",
+        "both" to "A + B"
+    )
+    val normalized = when (selectedSlot.lowercase()) {
+        "b" -> "b"
+        "both" -> "both"
+        else -> "a"
+    }
+    OneUiSegmentedPillToggle(
+        options = options,
+        selectedOption = normalized,
+        onOptionSelected = onSlotSelected,
+        modifier = modifier
+    )
+}
+
+@Composable
+fun FlashModeSegmentedToggle(
+    selectedStrategy: FlashModeStrategy,
+    onStrategySelected: (FlashModeStrategy) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val options = FlashModeStrategy.entries.map { it to it.shortLabel }
+    OneUiSegmentedPillToggle(
+        options = options,
+        selectedOption = selectedStrategy,
+        onOptionSelected = onStrategySelected,
+        modifier = modifier,
+        activeColor = OneUiCyan,
+        activeTextColor = OneUiCyanDeep
+    )
 }

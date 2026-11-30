@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sid_imp.leaf.fastboot.FastbootMode
+import com.sid_imp.leaf.fastboot.FlashModeStrategy
 import com.sid_imp.leaf.script.ActiveExtractionWorker
 import com.sid_imp.leaf.script.FlashExecutionState
 import com.sid_imp.leaf.script.ZipExtractionProgress
@@ -91,6 +92,8 @@ fun ScriptFlasherScreen(
     val hasVbmetaPartition by viewModel.hasVbmetaPartition.collectAsState()
     val rebootAfterFlash by viewModel.rebootAfterFlash.collectAsState()
     val postFlashRebootTarget by viewModel.postFlashRebootTarget.collectAsState()
+    val flashModeStrategy by viewModel.flashModeStrategy.collectAsState()
+    val detectedProfileLabel by viewModel.detectedProfileLabel.collectAsState()
     val deviceInfo by viewModel.deviceInfo.collectAsState()
     val fastbootMode by viewModel.fastbootMode.collectAsState()
     val partitionOverrides by viewModel.partitionOverrides.collectAsState()
@@ -616,11 +619,17 @@ fun ScriptFlasherScreen(
                                     rebootSummary = rebootSummary,
                                     rebootAfterFlash = rebootAfterFlash,
                                     postFlashRebootTarget = postFlashRebootTarget,
+                                    flashModeStrategy = flashModeStrategy,
+                                    detectedProfileLabel = detectedProfileLabel,
                                     detectedDeviceSlot = detectedDeviceSlot,
                                     onInfoClick = { bounds ->
                                         featureInfoRequest = FeatureInfoRequest(FeatureInfoKey.BOOT_SELECTION, bounds)
                                     },
+                                    onModeInfoClick = { bounds ->
+                                        featureInfoRequest = FeatureInfoRequest(FeatureInfoKey.FLASH_MODE_STRATEGY, bounds)
+                                    },
                                     onSlotSelected = { slot -> viewModel.setSelectedRomSlot(slot) },
+                                    onFlashModeSelected = { mode -> viewModel.setFlashModeStrategy(mode) },
                                     onRebootOptionSelected = { enabled, target ->
                                         viewModel.setPostFlashRebootOption(enabled, target)
                                     }
@@ -679,6 +688,7 @@ fun ScriptFlasherScreen(
                             RomWizardStep.SUMMARY -> {
                                 OneUiFlashSummaryCard(
                                     slotSummary = slotSummary,
+                                    flashModeLabel = flashModeStrategy.shortLabel,
                                     rebootSummary = rebootSummary,
                                     wipeDataEnabled = wipeDataEnabled,
                                     customCount = partitionOverrides.size,
@@ -1025,10 +1035,12 @@ fun ScriptFlasherScreen(
             selectedSlot = selectedSlot,
             rebootAfterFlash = rebootAfterFlash,
             postFlashRebootTarget = postFlashRebootTarget,
+            flashModeStrategy = flashModeStrategy,
             detectedDeviceSlot = detectedDeviceSlot,
             originBounds = slotRebootOrigin,
             onDismiss = { showSlotRebootMenu = false },
             onSlotSelected = { slot -> viewModel.setSelectedRomSlot(slot) },
+            onFlashModeSelected = { mode -> viewModel.setFlashModeStrategy(mode) },
             onRebootOptionSelected = { enabled, target ->
                 viewModel.setPostFlashRebootOption(enabled, target)
             },
@@ -1244,15 +1256,73 @@ private fun OneUiWizardStepProgressStrip(
 }
 
 @Composable
+private fun OneUiFlashModeBlock(
+    flashModeStrategy: FlashModeStrategy,
+    onFlashModeSelected: (FlashModeStrategy) -> Unit,
+    onInfoClick: (Rect?) -> Unit
+) {
+    val metrics = LocalLeafUiMetrics.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(metrics.innerCornerRadiusDp.dp))
+            .background(OneUiInnerTile)
+            .padding(metrics.innerCardPaddingDp.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Fastboot Mode Style",
+                    fontFamily = IosRoundedFontFamily,
+                    fontSize = metrics.bodySp.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = OneUiTextPrimary,
+                    maxLines = 1
+                )
+                Text(
+                    text = flashModeStrategy.title,
+                    fontFamily = IosRoundedFontFamily,
+                    fontSize = metrics.captionSp.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = OneUiCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            OneUiInfoButton(
+                onClick = onInfoClick,
+                tint = OneUiCyan,
+                badgeBg = OneUiCardSurface
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        FlashModeSegmentedToggle(
+            selectedStrategy = flashModeStrategy,
+            onStrategySelected = onFlashModeSelected,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
 private fun OneUiBootSelectionStepCard(
     selectedSlot: String,
     slotSummary: String,
     rebootSummary: String,
     rebootAfterFlash: Boolean,
     postFlashRebootTarget: String,
+    flashModeStrategy: FlashModeStrategy,
+    detectedProfileLabel: String?,
     detectedDeviceSlot: String?,
     onInfoClick: (Rect?) -> Unit,
+    onModeInfoClick: (Rect?) -> Unit,
     onSlotSelected: (String) -> Unit,
+    onFlashModeSelected: (FlashModeStrategy) -> Unit,
     onRebootOptionSelected: (Boolean, String) -> Unit
 ) {
     val metrics = LocalLeafUiMetrics.current
@@ -1292,6 +1362,26 @@ private fun OneUiBootSelectionStepCard(
             }
             Spacer(modifier = Modifier.width(6.dp))
             OneUiInfoButton(onClick = onInfoClick, badgeBg = OneUiInnerTile)
+        }
+
+        if (detectedProfileLabel != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(OneUiCyanSurface)
+                    .padding(horizontal = 9.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = detectedProfileLabel,
+                    fontFamily = IosRoundedFontFamily,
+                    fontSize = metrics.microSp.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = OneUiCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 8.dp else 10.dp))
@@ -1362,6 +1452,14 @@ private fun OneUiBootSelectionStepCard(
 
         Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
 
+        OneUiFlashModeBlock(
+            flashModeStrategy = flashModeStrategy,
+            onFlashModeSelected = onFlashModeSelected,
+            onInfoClick = onModeInfoClick
+        )
+
+        Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
+
         Text(
             text = "When Flashing Finishes",
             fontFamily = IosRoundedFontFamily,
@@ -1380,7 +1478,7 @@ private fun OneUiBootSelectionStepCard(
         Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
 
         OneUiSelectionPreviewPill(
-            text = "Selected right now: $slotSummary • $rebootSummary",
+            text = "Selected right now: $slotSummary • ${flashModeStrategy.shortLabel} • $rebootSummary",
             accent = OneUiEmerald,
             surfaceBg = OneUiActiveSurface
         )
@@ -1879,6 +1977,7 @@ private fun OneUiVbmetaStepCard(
 @Composable
 private fun OneUiFlashSummaryCard(
     slotSummary: String,
+    flashModeLabel: String,
     rebootSummary: String,
     wipeDataEnabled: Boolean,
     customCount: Int,
@@ -1942,8 +2041,8 @@ private fun OneUiFlashSummaryCard(
             horizontalArrangement = Arrangement.spacedBy(if (metrics.isCompactWidth) 8.dp else 10.dp)
         ) {
             OneUiSummaryGridTile(
-                title = "Boot & Restart",
-                valueLabel = "$slotSummary • $rebootSummary",
+                title = "Boot & Mode",
+                valueLabel = "$slotSummary • $flashModeLabel • $rebootSummary",
                 icon = Icons.Default.Tune,
                 accent = OneUiMint,
                 badgeBg = OneUiActiveSurface,
@@ -2014,10 +2113,12 @@ private fun AnchoredSlotRebootMenu(
     selectedSlot: String,
     rebootAfterFlash: Boolean,
     postFlashRebootTarget: String,
+    flashModeStrategy: FlashModeStrategy,
     detectedDeviceSlot: String?,
     originBounds: Rect?,
     onDismiss: () -> Unit,
     onSlotSelected: (String) -> Unit,
+    onFlashModeSelected: (FlashModeStrategy) -> Unit,
     onRebootOptionSelected: (Boolean, String) -> Unit,
     onInfoClick: (FeatureInfoKey, Rect?) -> Unit
 ) {
@@ -2139,6 +2240,14 @@ private fun AnchoredSlotRebootMenu(
 
             Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
 
+            OneUiFlashModeBlock(
+                flashModeStrategy = flashModeStrategy,
+                onFlashModeSelected = onFlashModeSelected,
+                onInfoClick = { bounds -> onInfoClick(FeatureInfoKey.FLASH_MODE_STRATEGY, bounds) }
+            )
+
+            Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2169,7 +2278,7 @@ private fun AnchoredSlotRebootMenu(
             Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
 
             OneUiSelectionPreviewPill(
-                text = "Selected right now: $slotSummary • $rebootSummary",
+                text = "Selected right now: $slotSummary • ${flashModeStrategy.shortLabel} • $rebootSummary",
                 accent = OneUiEmerald,
                 surfaceBg = OneUiActiveSurface
             )

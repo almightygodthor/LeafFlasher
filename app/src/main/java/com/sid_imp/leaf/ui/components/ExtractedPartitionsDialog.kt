@@ -79,7 +79,7 @@ fun ExtractedPartitionsDialog(
             "Bootloader" to "Bootloader ($bootloaderCount)",
             "FastbootD" to "FastbootD ($fastbootdCount)"
         )
-        listOf("Core", "Firmware", "VBMeta", "Logical", "Super Wipe", "Extra").forEach { cat ->
+        listOf("Core", "Firmware", "VBMeta", "Logical", "Super Wipe", "Protected", "Extra").forEach { cat ->
             val cnt = extractedPartitions.count { it.category == cat }
             if (cnt > 0) {
                 list.add(cat to "$cat ($cnt)")
@@ -431,6 +431,7 @@ private fun oneUiCategoryColors(category: String): Pair<Color, Color> {
         "Core" -> OneUiActiveSurface to OneUiEmerald
         "Logical" -> OneUiCyanSurface to OneUiCyan
         "VBMeta", "Super Wipe" -> OneUiAmberSurface to OneUiAmber
+        "Protected" -> OneUiDangerSurface to OneUiDangerRed
         "Firmware" -> Color(0xFF172D23) to OneUiMint
         else -> OneUiTrack to OneUiTextSecondary
     }
@@ -442,12 +443,14 @@ private fun OneUiExtractedPartitionTile(
     formatBytes: (Long) -> String
 ) {
     val modeColor = when {
+        item.category == "Protected" -> OneUiDangerRed
         !item.isIncludedInFlashPlan -> OneUiTextMuted
         item.category == "Super Wipe" -> OneUiAmber
         item.isFastbootd -> OneUiCyan
         else -> OneUiEmerald
     }
     val modeLabel = when {
+        item.category == "Protected" -> "Protected (Skipped)"
         !item.isIncludedInFlashPlan -> "Skipped"
         item.isFastbootd -> "FastbootD Mode"
         else -> "Bootloader Mode"
