@@ -6,14 +6,16 @@ import kotlinx.coroutines.withContext
 import java.io.InputStream
 
 class FastbootSimulatedDevice(
-    private val hasDynamicPartitions: Boolean = true
+    private val hasDynamicPartitions: Boolean = true,
+    private val isOplusMtk: Boolean = false,
+    private val maxDownloadSizeBytes: Long = 512L * 1024 * 1024
 ) : FastbootDevice {
 
     private var connected = true
     private var isUserspaceMode = false
     private var activeSlot = "a"
-    private var productName = "Universal Android Device"
-    private var bootloaderVersion = "UNIVERSAL-BOOTLOADER"
+    private var productName = if (isOplusMtk) "RMX3561" else "Universal Android Device"
+    private var bootloaderVersion = if (isOplusMtk) "OPLUS-MT6895-LK" else "UNIVERSAL-BOOTLOADER"
 
     override val isConnected: Boolean
         get() = connected
@@ -44,24 +46,15 @@ class FastbootSimulatedDevice(
         delay(120) // Realistic USB command latency
 
         when {
+            cmd == "${FastbootConstants.CMD_GETVAR}all" -> {
+                val allVars = buildSimulatedVars()
+                allVars.forEach { (k, v) -> infoCallback("$k: $v") }
+                FastbootResponse(ResponseType.OKAY, "Done!")
+            }
+
             cmd.startsWith(FastbootConstants.CMD_GETVAR) -> {
                 val varName = cmd.removePrefix(FastbootConstants.CMD_GETVAR)
-                val value = when (varName) {
-                    "product" -> productName
-                    "version" -> "0.5"
-                    "version-bootloader" -> bootloaderVersion
-                    "current-slot" -> activeSlot
-                    "slot-count" -> "2"
-                    "is-userspace" -> if (isUserspaceMode) "yes" else "no"
-                    "super-partition-name" -> if (hasDynamicPartitions) "super" else ""
-                    "partition-size:super" -> if (hasDynamicPartitions) "0x40000000" else ""
-                    "partition-type:system" -> if (hasDynamicPartitions) "" else "raw"
-                    "partition-size:system" -> if (hasDynamicPartitions) "" else "0x80000000"
-                    "max-download-size" -> "0x20000000" // 512 MB
-                    "unlocked" -> "yes"
-                    "secure" -> "no"
-                    else -> ""
-                }
+                val value = buildSimulatedVars()[varName] ?: ""
                 FastbootResponse(ResponseType.OKAY, value)
             }
 
@@ -226,21 +219,80 @@ class FastbootSimulatedDevice(
         sendCommand("${FastbootConstants.CMD_SET_ACTIVE}$slot")
     }
 
+    private fun buildSimulatedVars(): Map<String, String> {
+        val vars = LinkedHashMap<String, String>()
+        vars["product"] = productName
+        vars["version"] = "0.5"
+        vars["version-bootloader"] = bootloaderVersion
+        vars["current-slot"] = activeSlot
+        vars["slot-count"] = "2"
+        vars["is-userspace"] = if (isUserspaceMode) "yes" else "no"
+        vars["max-download-size"] = "0x${maxDownloadSizeBytes.toString(16)}"
+        vars["unlocked"] = "yes"
+        vars["secure"] = "no"
+        if (hasDynamicPartitions) {
+            vars["super-partition-name"] = "super"
+            vars["partition-size:super"] = "0x280000000"
+            if (isUserspaceMode) {
+                val logicalList = if (isOplusMtk) {
+                    listOf("system", "vendor", "product", "odm", "my_product", "my_stock", "my_heytap", "my_bigball", "my_preload")
+                } else {
+                    listOf("system", "vendor", "product", "odm")
+                }
+                for (stem in logicalList) {
+                    vars["is-logical:${stem}_a"] = "yes"
+                    vars["is-logical:${stem}_b"] = "yes"
+                    vars["partition-size:${stem}_a"] = "0x10000000"
+                    vars["partition-size:${stem}_b"] = "0x10000000"
+                }
+            }
+        } else {
+            vars["partition-type:system"] = "raw"
+            vars["partition-size:system"] = "0x80000000"
+        }
+        if (isOplusMtk) {
+            vars["platform"] = "mt6895"
+            vars["has-slot:boot"] = "yes"
+            vars["has-slot:dtbo"] = "yes"
+            vars["has-slot:vbmeta"] = "yes"
+            vars["has-slot:splash"] = "no"
+            vars["partition-size:boot_a"] = "0x4000000"
+            vars["partition-size:dtbo_a"] = "0x800000"
+            vars["partition-size:vbmeta_a"] = "0x800000"
+            vars["partition-size:splash"] = "0x2000000"
+            if (!isUserspaceMode) {
+                vars["partition-size:lk_a"] = "0x400000"
+                vars["partition-size:md1img_a"] = "0x8000000"
+                vars["partition-size:preloader_a"] = "0x100000"
+            }
+        }
+        return vars
+    }
+
     override suspend fun getVariable(name: String): String? = withContext(Dispatchers.IO) {
         val resp = sendCommand("${FastbootConstants.CMD_GETVAR}$name")
         if (resp.isSuccess) resp.payload else null
     }
 
+    override suspend fun getAllVariables(): Map<String, String> = withContext(Dispatchers.IO) {
+        buildSimulatedVars()
+    }
+
     override suspend fun fetchDeviceInfo(): DeviceInfo = withContext(Dispatchers.IO) {
+        val vars = buildSimulatedVars()
         DeviceInfo(
             productName = productName,
             bootloaderVersion = bootloaderVersion,
             currentSlot = activeSlot,
             slotCount = 2,
             isUserspace = isUserspaceMode,
-            maxDownloadSize = 512 * 1024 * 1024L,
+            maxDownloadSize = maxDownloadSizeBytes,
             serialNumber = serialNumber,
-            isVerifiedFastboot = true
+            isVerifiedFastboot = true,
+            hardwarePlatform = vars["platform"].orEmpty(),
+            superPartitionName = vars["super-partition-name"].orEmpty(),
+            isUnlocked = true,
+            partitionVars = vars
         )
     }
 
