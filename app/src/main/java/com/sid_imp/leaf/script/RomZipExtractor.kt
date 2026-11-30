@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
+import com.sid_imp.leaf.fastboot.OplusMtkProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -124,33 +125,15 @@ data class SelectiveExtractionResult(
 
 object RomZipExtractor {
 
-    private val CORE_STEMS = setOf(
-        "boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo", "recovery"
-    )
-
-    private val FIRMWARE_STEMS = setOf(
-        "apusys", "ccu", "connsys_bt", "connsys_gnss", "connsys_wifi", "dpm",
-        "gpueb", "gz", "lk", "logo", "mcf_ota", "mcupm", "modem", "pi_img",
-        "scp", "spmfw", "sspm", "tee", "vcp", "preloader", "abl", "xbl",
-        "xbl_config", "xbl_ramdump", "tz", "hyp", "aop", "aop_config", "dsp",
-        "bluetooth", "qupfw", "devcfg", "keymaster", "uefisecapp", "featenabler",
-        "imagefv", "shrm", "cpucp", "audio_dsp", "md1img", "cam_vpu1", "cam_vpu2",
-        "cam_vpu3", "spunvm", "storsec", "multiimgoem", "splash"
-    )
-
-    private val LOGICAL_STEMS = setOf(
-        "odm_dlkm", "odm", "vendor_dlkm", "product", "vendor",
-        "system_dlkm", "system_ext", "system"
-    )
-
     fun classifyPartitionCategory(stem: String, phase: FlashingPhase? = null): String {
-        val clean = stem.lowercase()
+        val clean = OplusMtkProfile.normalizeStem(stem)
         return when {
+            OplusMtkProfile.isProtectedPartition(clean) -> "Protected"
             clean == "super_empty" -> "Super Wipe"
-            clean == "super" || clean in LOGICAL_STEMS || clean.startsWith("my_") || phase == FlashingPhase.LOGICAL_DYNAMIC -> "Logical"
+            clean == "super" || OplusMtkProfile.isKnownLogicalStem(clean) || phase == FlashingPhase.LOGICAL_DYNAMIC -> "Logical"
             clean == "vbmeta" || clean.startsWith("vbmeta_") -> "VBMeta"
-            clean in CORE_STEMS -> "Core"
-            clean in FIRMWARE_STEMS || phase == FlashingPhase.FIRMWARE_BOOTLOADER -> "Firmware"
+            clean in OplusMtkProfile.CORE_BOOT_STEMS -> "Core"
+            clean in OplusMtkProfile.FIRMWARE_STEMS || phase == FlashingPhase.FIRMWARE_BOOTLOADER -> "Firmware"
             else -> "Extra"
         }
     }
@@ -199,15 +182,24 @@ object RomZipExtractor {
             .map { (stem, img) ->
                 val targets = targetsByStem[stem].orEmpty()
                 val taskPhase = phaseByStem[stem]
+                val category = classifyPartitionCategory(stem, taskPhase)
                 val isFastbootd = when {
+                    category == "Protected" -> false
                     taskPhase == FlashingPhase.LOGICAL_DYNAMIC -> true
                     taskPhase == FlashingPhase.FIRMWARE_BOOTLOADER -> false
-                    stem == "super_empty" || stem == "super" || stem in LOGICAL_STEMS || stem.startsWith("my_") -> true
+                    stem == "super_empty" || stem == "super" || OplusMtkProfile.isKnownLogicalStem(stem) -> true
                     else -> false
                 }
-                val flashMode = if (isFastbootd) "FastbootD" else "Bootloader (Fastboot)"
-                val category = classifyPartitionCategory(stem, taskPhase)
-                val phaseLabel = if (stem == "super_empty") "Super Wipe" else flashMode
+                val flashMode = when {
+                    category == "Protected" -> "Protected (Skipped)"
+                    isFastbootd -> "FastbootD"
+                    else -> "Bootloader (Fastboot)"
+                }
+                val phaseLabel = when {
+                    stem == "super_empty" -> "Super Wipe"
+                    category == "Protected" -> "Safety Guard"
+                    else -> flashMode
+                }
 
                 ExtractedPartitionItem(
                     stem = stem,
@@ -2009,16 +2001,9 @@ object RomZipExtractor {
         }
         val activeSlot = if (targetSlot.lowercase() == "b") "b" else "a"
 
-        val coreOrder = listOf(
-            "boot", "dtbo", "init_boot", "vendor_boot", "apusys", "ccu", "connsys_bt",
-            "connsys_gnss", "connsys_wifi", "dpm", "gpueb", "gz", "lk", "logo", "mcf_ota",
-            "mcupm", "modem", "pi_img", "scp", "spmfw", "sspm", "tee", "vcp", "preloader"
-        )
-        val vbmetaOrder = listOf("vbmeta", "vbmeta_system", "vbmeta_vendor")
-        val logicalOrder = listOf(
-            "odm_dlkm", "odm", "vendor_dlkm", "product", "vendor",
-            "system_dlkm", "system_ext", "system"
-        )
+        val coreOrder = OplusMtkProfile.CORE_FLASH_ORDER
+        val vbmetaOrder = OplusMtkProfile.VBMETA_FLASH_ORDER
+        val logicalOrder = OplusMtkProfile.LOGICAL_FLASH_ORDER
 
         // 1. Initial slot
         tasks.add(
@@ -2056,16 +2041,31 @@ object RomZipExtractor {
             handledStems.add(stem)
             handledStems.add(defaultImg.stem)
             if (stem == "preloader") {
-                val img = findImage(stem, "a") ?: defaultImg
+                val preloaderSlot = if (targetSlot.equals("b", ignoreCase = true)) "b" else "a"
+                val img = findImage(stem, preloaderSlot) ?: defaultImg
+                val preloaderTarget = "preloader_$preloaderSlot"
                 tasks.add(
                     FlashTask(
                         id = id++,
                         type = TaskType.FLASH,
-                        rawCommandLine = "fastboot flash preloader_a ${img.name}",
-                        partition = "preloader_a",
+                        rawCommandLine = "fastboot flash $preloaderTarget ${img.name}",
+                        partition = preloaderTarget,
                         fileName = img.name,
                         fileUri = img.uri,
                         fileSize = img.size,
+                        phase = FlashingPhase.FIRMWARE_BOOTLOADER
+                    )
+                )
+            } else if (stem in OplusMtkProfile.KNOWN_UNSLOTTED_STEMS) {
+                tasks.add(
+                    FlashTask(
+                        id = id++,
+                        type = TaskType.FLASH,
+                        rawCommandLine = "fastboot flash $stem ${defaultImg.name}",
+                        partition = stem,
+                        fileName = defaultImg.name,
+                        fileUri = defaultImg.uri,
+                        fileSize = defaultImg.size,
                         phase = FlashingPhase.FIRMWARE_BOOTLOADER
                     )
                 )
@@ -2112,29 +2112,47 @@ object RomZipExtractor {
             }
         }
 
-        // Any remaining loose firmware images not covered in coreOrder, vbmetaOrder, or logicalOrder
+        // Any remaining loose firmware images not covered in coreOrder, vbmetaOrder, or logical partitions.
+        // Protected MTK/OPLUS partitions (nvram, nvdata, proinfo, persist, ocdt, opporeserve2, etc.) are
+        // strictly excluded from automatic flashing.
         for (img in images) {
             val base = img.stem
             if (base.isNotBlank() &&
-                base !in logicalOrder &&
+                !OplusMtkProfile.isKnownLogicalStem(base) &&
+                !OplusMtkProfile.isProtectedPartition(base) &&
                 base != "super" &&
                 base != "super_empty" &&
                 base !in handledStems) {
                 handledStems.add(base)
-                for (slot in slotsToFlash) {
-                    val partTarget = "${base}_$slot"
+                if (base in OplusMtkProfile.KNOWN_UNSLOTTED_STEMS) {
                     tasks.add(
                         FlashTask(
                             id = id++,
                             type = TaskType.FLASH,
-                            rawCommandLine = "fastboot flash $partTarget ${img.name}",
-                            partition = partTarget,
+                            rawCommandLine = "fastboot flash $base ${img.name}",
+                            partition = base,
                             fileName = img.name,
                             fileUri = img.uri,
                             fileSize = img.size,
                             phase = FlashingPhase.FIRMWARE_BOOTLOADER
                         )
                     )
+                } else {
+                    for (slot in slotsToFlash) {
+                        val partTarget = "${base}_$slot"
+                        tasks.add(
+                            FlashTask(
+                                id = id++,
+                                type = TaskType.FLASH,
+                                rawCommandLine = "fastboot flash $partTarget ${img.name}",
+                                partition = partTarget,
+                                fileName = img.name,
+                                fileUri = img.uri,
+                                fileSize = img.size,
+                                phase = FlashingPhase.FIRMWARE_BOOTLOADER
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -2142,7 +2160,13 @@ object RomZipExtractor {
         // 4. Fastbootd reboot transition
         val superImg = images.firstOrNull { it.name.equals("super.img", ignoreCase = true) || it.stem == "super" }
         val superEmpty = images.firstOrNull { it.name.equals("super_empty.img", ignoreCase = true) || it.stem == "super_empty" }
-        val hasLogical = images.any { f -> f.stem in logicalOrder }
+        val extraDynamicStems = images.asSequence()
+            .map { it.stem }
+            .filter { it.isNotBlank() && OplusMtkProfile.isKnownLogicalStem(it) && it !in logicalOrder }
+            .distinct()
+            .toList()
+        val effectiveLogicalOrder = logicalOrder + extraDynamicStems
+        val hasLogical = images.any { f -> OplusMtkProfile.isKnownLogicalStem(f.stem) }
 
         if (hasLogical || superImg != null || superEmpty != null) {
             tasks.add(
@@ -2185,10 +2209,10 @@ object RomZipExtractor {
                     )
                 )
             } else if (hasLogical) {
-                // Per AOSP/source.android.com fastbootd docs, logical partitions inside super target
-                // ONLY the active slot (never duplicate _a + _b in fastbootd even when A+B is chosen for bootloader).
-                for (stem in logicalOrder) {
-                    val img = findImage(stem) ?: continue
+                // Per AOSP/OPLUS fastbootd rules, logical partitions inside super (including my_*)
+                // target ONLY the active slot (never duplicate _a + _b in fastbootd even when A+B is chosen).
+                for (stem in effectiveLogicalOrder) {
+                    val img = findImage(stem, activeSlot) ?: findImage(stem) ?: continue
                     val partTarget = "${stem}_$activeSlot"
                     tasks.add(
                         FlashTask(

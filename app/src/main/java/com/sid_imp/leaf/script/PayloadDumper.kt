@@ -559,8 +559,10 @@ object PayloadDumper {
 
         // Prioritize firmware partitions first so device controls & fastbootd files are ready immediately
         val criticalFirmware = setOf(
-            "boot", "init_boot", "dtbo", "vendor_boot", "lk", "vbmeta", "vbmeta_system",
-            "vbmeta_vendor", "preloader_raw", "logo", "tee", "modem", "apusys", "dpm"
+            "boot", "init_boot", "dtbo", "vendor_boot", "recovery", "lk", "lk2",
+            "vbmeta", "vbmeta_system", "vbmeta_vendor", "preloader_raw", "logo",
+            "splash", "oplusstanvbk", "tee", "md1img", "modem", "apusys", "dpm",
+            "scp", "sspm", "gz"
         )
         val sortedPartitions = partitionsToExtract.sortedByDescending { it.name.lowercase() in criticalFirmware }
 

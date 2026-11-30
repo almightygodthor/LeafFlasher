@@ -1,5 +1,6 @@
 package com.sid_imp.leaf.script
 
+import com.sid_imp.leaf.fastboot.OplusMtkProfile
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
@@ -15,19 +16,7 @@ object FlashScriptParser {
      * "super_empty.img" -> "super_empty", "preloader_raw.img" -> "preloader".
      */
     fun normalizePartitionStem(name: String): String {
-        val noExt = name
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .substringBeforeLast('.')
-            .lowercase()
-            .trim()
-        val stem = noExt.removeSuffix("_a").removeSuffix("_b")
-        return when {
-            stem == "super_empty" || stem.startsWith("super_empty") || stem.endsWith("_super_empty") -> "super_empty"
-            stem == "preloader_raw" || stem.startsWith("preloader") -> "preloader"
-            stem in setOf("stock_lk", "lk_stock", "patched_lk", "lk_patched") -> "lk"
-            else -> stem
-        }
+        return OplusMtkProfile.normalizeStem(name)
     }
 
     fun isWipeSuperTask(task: FlashTask): Boolean {
@@ -128,17 +117,10 @@ object FlashScriptParser {
         }
     }
 
-    private val KNOWN_LOGICAL_PARTITIONS = setOf(
-        "system", "system_a", "system_b",
-        "vendor", "vendor_a", "vendor_b",
-        "product", "product_a", "product_b",
-        "system_ext", "system_ext_a", "system_ext_b",
-        "odm", "odm_a", "odm_b",
-        "odm_dlkm", "odm_dlkm_a", "odm_dlkm_b",
-        "vendor_dlkm", "vendor_dlkm_a", "vendor_dlkm_b",
-        "system_dlkm", "system_dlkm_a", "system_dlkm_b",
-        "super"
-    )
+    private fun isKnownLogicalPartition(partitionName: String): Boolean {
+        return OplusMtkProfile.isKnownLogicalStem(partitionName) ||
+            partitionName.equals("super", ignoreCase = true)
+    }
 
     /**
      * Parses Windows .bat, .cmd or Bash / Termux .sh script content into structured FlashTask list.
@@ -491,8 +473,10 @@ object FlashScriptParser {
                 tok == "-S" && i + 1 < allTokens.size -> {
                     i++ // Skip max sparse size argument (e.g. -S 512M)
                 }
-                tok == "%*" || tok == "%1" || tok == "%2" || tok == "-u" || tok == "--skip-secondary" -> {
-                    // Ignore batch argument pass-throughs
+                tok == "%*" || tok == "%1" || tok == "%2" || tok == "-u" ||
+                    tok == "--skip-secondary" || tok == "--force" ||
+                    tok == "--skip-reboot" || tok == "--unbuffered" -> {
+                    // Ignore batch argument pass-throughs and non-positional fastboot flags
                 }
                 else -> {
                     remainingArgs.add(tok)
@@ -660,8 +644,7 @@ object FlashScriptParser {
                     if (rebootIndex >= 0) {
                         t.phase = if (i < rebootIndex) FlashingPhase.FIRMWARE_BOOTLOADER else FlashingPhase.LOGICAL_DYNAMIC
                     } else {
-                        val cleanPart = t.partition.lowercase().removeSuffix("_a").removeSuffix("_b")
-                        t.phase = if (cleanPart in KNOWN_LOGICAL_PARTITIONS) FlashingPhase.LOGICAL_DYNAMIC else FlashingPhase.FIRMWARE_BOOTLOADER
+                        t.phase = if (isKnownLogicalPartition(t.partition)) FlashingPhase.LOGICAL_DYNAMIC else FlashingPhase.FIRMWARE_BOOTLOADER
                     }
                 }
                 else -> {

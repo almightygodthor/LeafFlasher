@@ -60,14 +60,8 @@ class FlashExecutor(
     companion object {
         private const val MAX_LOG_LINES = 5000
         private const val PROGRESS_EMIT_INTERVAL_MS = 65L
-        private val KNOWN_LOGICAL_STEMS = setOf(
-            "odm_dlkm", "odm", "vendor_dlkm", "product", "vendor",
-            "system_dlkm", "system_ext", "system"
-        )
-
         fun isLogicalPartitionTarget(target: String): Boolean {
-            val clean = target.lowercase().removeSuffix("_a").removeSuffix("_b")
-            return clean in KNOWN_LOGICAL_STEMS
+            return OplusMtkProfile.isKnownLogicalStem(target)
         }
 
         fun requiresFastbootd(tasks: List<FlashTask>): Boolean = tasks.any {
@@ -158,9 +152,117 @@ class FlashExecutor(
         addLog("Flashing resumed")
     }
 
+    private suspend fun deleteOppositeSlotLogicalPartitions(
+        device: FastbootDevice,
+        oppSlot: String,
+        probe: FastbootPartitionProbe
+    ) {
+        val targets = linkedSetOf<String>()
+        for (stem in OplusMtkProfile.KNOWN_LOGICAL_STEMS) {
+            targets.add("${stem}_$oppSlot")
+        }
+        for (livePart in probe.logicalPartitions) {
+            if (livePart.endsWith("_$oppSlot", ignoreCase = true)) {
+                targets.add(livePart.lowercase())
+            }
+        }
+        for (part in targets) {
+            device.sendCommand("delete-logical-partition:$part")
+        }
+    }
+
+    private suspend fun preResetLogicalPartitions(
+        device: FastbootDevice,
+        tasks: List<FlashTask>,
+        activeSlot: String,
+        probe: FastbootPartitionProbe
+    ) {
+        val oppSlot = if (activeSlot == "a") "b" else "a"
+        device.sendCommand("snapshot-update:cancel")
+
+        deleteOppositeSlotLogicalPartitions(device, oppSlot, probe)
+
+        val scriptLogicalStems = tasks.asSequence()
+            .filter {
+                it.type == TaskType.FLASH &&
+                    !FlashScriptParser.isWipeSuperTask(it) &&
+                    !it.partition.equals("super", ignoreCase = true) &&
+                    (it.phase == FlashingPhase.LOGICAL_DYNAMIC ||
+                        isLogicalPartitionTarget(it.partition.ifBlank { it.fileName }))
+            }
+            .map { FlashScriptParser.normalizePartitionStem(it.partition.ifBlank { it.fileName }) }
+            .filter { it.isNotBlank() && it != "super" && it != "super_empty" }
+            .distinct()
+            .toSet()
+
+        // Remove stale logical partitions on the active slot (e.g. OPLUS my_* when switching to AOSP)
+        for (livePart in probe.logicalPartitions) {
+            val low = livePart.lowercase()
+            if (low.endsWith("_$activeSlot")) {
+                val liveStem = FlashScriptParser.normalizePartitionStem(low)
+                if (liveStem !in scriptLogicalStems) {
+                    device.sendCommand("delete-logical-partition:$low")
+                }
+            }
+        }
+
+        for (stem in scriptLogicalStems) {
+            val target = "${stem}_$activeSlot"
+            val r = device.sendCommand("resize-logical-partition:$target:0")
+            if (!r.isSuccess) {
+                val p = r.payload.lowercase()
+                if (p.contains("not found") || p.contains("does not exist") || p.contains("no such")) {
+                    device.sendCommand("create-logical-partition:$target:0")
+                }
+            }
+        }
+    }
+
+    private suspend fun resizeOrCreateLogicalPartition(
+        device: FastbootDevice,
+        partition: String,
+        targetSize: Long,
+        probe: FastbootPartitionProbe
+    ): FastbootResponse {
+        var resizeResp = device.sendCommand("resize-logical-partition:$partition:$targetSize")
+        if (resizeResp.isSuccess) return resizeResp
+
+        val oppSlot = if (partition.endsWith("_a", ignoreCase = true)) "b" else "a"
+        val payload = resizeResp.payload.lowercase()
+        return when {
+            payload.contains("lock") || payload.contains("not allowed") -> resizeResp
+            payload.contains("not found") ||
+                payload.contains("does not exist") ||
+                payload.contains("no such") ||
+                payload.contains("unknown partition") ||
+                payload.contains("failed to find") -> {
+                var createResp = device.sendCommand("create-logical-partition:$partition:$targetSize")
+                if (!createResp.isSuccess) {
+                    val cPayload = createResp.payload.lowercase()
+                    if (cPayload.contains("no space") || cPayload.contains("not enough space")) {
+                        deleteOppositeSlotLogicalPartitions(device, oppSlot, probe)
+                        createResp = device.sendCommand("create-logical-partition:$partition:$targetSize")
+                    }
+                }
+                createResp
+            }
+            payload.contains("no space") || payload.contains("not enough space") -> {
+                deleteOppositeSlotLogicalPartitions(device, oppSlot, probe)
+                resizeResp = device.sendCommand("resize-logical-partition:$partition:$targetSize")
+                if (!resizeResp.isSuccess) {
+                    device.sendCommand("delete-logical-partition:$partition")
+                    resizeResp = device.sendCommand("create-logical-partition:$partition:$targetSize")
+                }
+                resizeResp
+            }
+            else -> resizeResp
+        }
+    }
+
     fun executeTasks(
         tasks: List<FlashTask>,
         scope: CoroutineScope,
+        strategy: FlashModeStrategy = FlashModeStrategy.AUTO,
         onComplete: (Boolean) -> Unit = {}
     ) {
         if (tasks.isEmpty()) {
@@ -187,37 +289,73 @@ class FlashExecutor(
                 return@launch
             }
             var activeDevice: FastbootDevice = initialDevice
+            var currentProbe = FastbootCapabilities.probeDevice(activeDevice)
 
-            val hasBootloaderPhaseFlash = tasks.any {
+            val romStems = tasks.asSequence()
+                .filter { it.type == TaskType.FLASH && !FlashScriptParser.isWipeSuperTask(it) }
+                .map { FlashScriptParser.normalizePartitionStem(it.partition.ifBlank { it.fileName }) }
+                .toList()
+            val profileLabel = OplusMtkProfile.detectDeviceProfileLabel(usbManager.deviceInfoFlow.value, romStems)
+            if (profileLabel != null) {
+                addLog("Profile: $profileLabel • Mode Strategy: ${strategy.shortLabel}")
+            }
+
+            val firmwareFlashTasks = tasks.filter {
                 it.phase == FlashingPhase.FIRMWARE_BOOTLOADER && it.type == TaskType.FLASH
             }
+            val hasBootloaderPhaseFlash = firmwareFlashTasks.isNotEmpty()
+            var stayInFastbootdSession = false
+
             if (initialMode == FastbootMode.FASTBOOTD && hasBootloaderPhaseFlash) {
-                addLog("Rebooting Fastbootd -> Bootloader...")
-                _progressFlow.value = _progressFlow.value.copy(
-                    state = FlashExecutionState.WAITING_FOR_RECONNECT,
-                    statusMessage = "Switching to Bootloader..."
-                )
-                activeDevice.reboot("bootloader")
-                val blDev = usbManager.waitForReconnection(
-                    expectedMode = FastbootMode.BOOTLOADER,
-                    onStatusUpdate = { status ->
-                        _progressFlow.value = _progressFlow.value.copy(statusMessage = status)
+                when (strategy) {
+                    FlashModeStrategy.FASTBOOTD_ONLY -> {
+                        stayInFastbootdSession = true
+                        addLog("Fastbootd Only mode — staying in Fastbootd (skipping Bootloader reboot)")
                     }
-                )
-                if (blDev == null) {
-                    addLog("✗ Bootloader reconnect timed out")
-                    _progressFlow.value = _progressFlow.value.copy(
-                        state = FlashExecutionState.FAILED,
-                        statusMessage = "Bootloader reconnect failed"
-                    )
-                    onComplete(false)
-                    return@launch
+                    FlashModeStrategy.AUTO -> {
+                        val allExposedInFastbootd = currentProbe.hasProbeData && firmwareFlashTasks.all { ft ->
+                            val stem = FlashScriptParser.normalizePartitionStem(ft.partition.ifBlank { ft.fileName })
+                            !OplusMtkProfile.isBootloaderOnlyStem(stem) &&
+                                currentProbe.isExposedPartition(ft.partition.ifBlank { stem }, currentProbe.activeSlot)
+                        }
+                        if (allExposedInFastbootd) {
+                            stayInFastbootdSession = true
+                            addLog("✓ Fastbootd supports all queued images — staying in Fastbootd")
+                        }
+                    }
+                    FlashModeStrategy.TWO_PHASE -> Unit
                 }
-                activeDevice = blDev
-                addLog("✓ Connected to Bootloader")
+
+                if (!stayInFastbootdSession) {
+                    addLog("Rebooting Fastbootd -> Bootloader...")
+                    _progressFlow.value = _progressFlow.value.copy(
+                        state = FlashExecutionState.WAITING_FOR_RECONNECT,
+                        statusMessage = "Switching to Bootloader..."
+                    )
+                    activeDevice.reboot("bootloader")
+                    val blDev = usbManager.waitForReconnection(
+                        expectedMode = FastbootMode.BOOTLOADER,
+                        onStatusUpdate = { status ->
+                            _progressFlow.value = _progressFlow.value.copy(statusMessage = status)
+                        }
+                    )
+                    if (blDev == null) {
+                        addLog("✗ Bootloader reconnect timed out (if OPLUS/Realme bootloader is restricted, switch to Fastbootd Only)")
+                        _progressFlow.value = _progressFlow.value.copy(
+                            state = FlashExecutionState.FAILED,
+                            statusMessage = "Bootloader reconnect failed"
+                        )
+                        onComplete(false)
+                        return@launch
+                    }
+                    activeDevice = blDev
+                    currentProbe = FastbootCapabilities.probeDevice(activeDevice)
+                    addLog("✓ Connected to Bootloader")
+                }
             }
 
-            var liveSlotCache: String? = usbManager.deviceInfoFlow.value?.currentSlot
+            var liveSlotCache: String? = (currentProbe.activeSlot
+                ?: usbManager.deviceInfoFlow.value?.currentSlot)
                 ?.takeIf { it.equals("a", true) || it.equals("b", true) }
                 ?.lowercase()
 
@@ -232,7 +370,8 @@ class FlashExecutor(
             ) {
                 true
             } else {
-                val detected = FastbootCapabilities.supportsDynamicPartitions(activeDevice)
+                val detected = currentProbe.supportsDynamicPartitions
+                    ?: FastbootCapabilities.supportsDynamicPartitions(activeDevice)
                 if (detected == false) {
                     addLog("Legacy partition layout detected — flashing in bootloader (no fastbootd)")
                     applyLegacyBootloaderLayout(tasks)
@@ -249,6 +388,7 @@ class FlashExecutor(
 
             var success = true
             var logicalPartitionsPreResetDone = false
+            val flashedUnslottedStems = mutableSetOf<String>()
 
             for (index in tasks.indices) {
                 if (isCancelled) {
@@ -296,11 +436,32 @@ class FlashExecutor(
                                 break
                             }
 
-                            val isPreloader = task.partition.startsWith("preloader", ignoreCase = true) ||
-                                              task.fileName.startsWith("preloader", ignoreCase = true)
+                            val stem = FlashScriptParser.normalizePartitionStem(task.partition.ifBlank { task.fileName })
+                            val isPreloader = stem == "preloader" ||
+                                task.partition.startsWith("preloader", ignoreCase = true) ||
+                                task.fileName.startsWith("preloader", ignoreCase = true)
                             val isSuperWipe = FlashScriptParser.isWipeSuperTask(task)
+                            val isMonolithicSuper = stem == "super" && !isSuperWipe
 
-                            var initialTarget = if (isPreloader && task.partition.isBlank()) "preloader_a" else task.partition
+                            if (activeDevice.currentMode == FastbootMode.FASTBOOTD &&
+                                strategy == FlashModeStrategy.FASTBOOTD_ONLY &&
+                                (isPreloader || OplusMtkProfile.isBootloaderOnlyStem(stem)) &&
+                                (!currentProbe.hasProbeData || !currentProbe.isExposedPartition(task.partition.ifBlank { stem }, liveSlotCache))
+                            ) {
+                                task.status = TaskStatus.SKIPPED
+                                task.errorMessage = "Bootloader-only partition skipped in Fastbootd Only mode"
+                                addLog("Skipping ${task.partition.ifBlank { stem }} (Bootloader-only in Fastbootd Only mode)")
+                                continue
+                            }
+
+                            var initialTarget = when {
+                                isMonolithicSuper -> "super"
+                                isPreloader && task.partition.isBlank() -> {
+                                    if (currentProbe.hasSlot("preloader") == false) "preloader"
+                                    else "preloader_${liveSlotCache ?: "a"}"
+                                }
+                                else -> task.partition
+                            }
 
                             val source = resolveFileSource(task.fileName, initialTarget, task.fileUri)
                                 ?: resolveFileSource(task.fileName, task.partition, task.fileUri)
@@ -398,11 +559,18 @@ class FlashExecutor(
                                 continue
                             }
 
-                            val isLogicalTarget = task.phase == FlashingPhase.LOGICAL_DYNAMIC ||
-                                isLogicalPartitionTarget(initialTarget)
-                            // Per AOSP fastboot.cpp: resolve un-suffixed logical partitions to active slot in fastbootd
+                            val probedLogical = if (isMonolithicSuper) false else currentProbe.isLogical(initialTarget)
+                            val isLogicalTarget = if (isMonolithicSuper) {
+                                false
+                            } else {
+                                probedLogical ?: (task.phase == FlashingPhase.LOGICAL_DYNAMIC ||
+                                    isLogicalPartitionTarget(initialTarget))
+                            }
+
                             if (isLogicalTarget && !initialTarget.endsWith("_a") && !initialTarget.endsWith("_b")) {
-                                val hasSlot = activeDevice.getVariable("has-slot:$initialTarget")?.equals("yes", ignoreCase = true) == true
+                                val hasSlot = currentProbe.hasSlot(initialTarget)
+                                    ?: activeDevice.getVariable("has-slot:$initialTarget")?.equals("yes", ignoreCase = true)
+                                    ?: true
                                 if (hasSlot) {
                                     val resolvedSlot = liveSlotCache
                                         ?: activeDevice.getVariable("current-slot")?.lowercase()?.takeIf { it == "a" || it == "b" }
@@ -410,50 +578,55 @@ class FlashExecutor(
                                     liveSlotCache = resolvedSlot
                                     initialTarget = "${initialTarget}_$resolvedSlot"
                                 }
+                            } else if (!isLogicalTarget && !isMonolithicSuper && !isPreloader) {
+                                val hasSlotPhysical = currentProbe.hasSlot(stem)
+                                    ?: activeDevice.getVariable("has-slot:$stem")?.let {
+                                        when {
+                                            it.equals("yes", ignoreCase = true) -> true
+                                            it.equals("no", ignoreCase = true) -> false
+                                            else -> null
+                                        }
+                                    }
+                                if (hasSlotPhysical == false) {
+                                    if (stem in flashedUnslottedStems) {
+                                        task.status = TaskStatus.SKIPPED
+                                        task.errorMessage = "Already flashed unslotted $stem"
+                                        addLog("Skipping duplicate slot flash for unslotted $stem")
+                                        continue
+                                    }
+                                    initialTarget = stem
+                                } else if (hasSlotPhysical == true && !initialTarget.endsWith("_a") && !initialTarget.endsWith("_b")) {
+                                    val resolvedSlot = liveSlotCache
+                                        ?: activeDevice.getVariable("current-slot")?.lowercase()?.takeIf { it == "a" || it == "b" }
+                                        ?: "a"
+                                    liveSlotCache = resolvedSlot
+                                    initialTarget = "${stem}_$resolvedSlot"
+                                }
+                            } else if (isPreloader && currentProbe.hasSlot("preloader") == false) {
+                                initialTarget = "preloader"
                             }
 
                             // Legacy devices flash their physical partitions from the bootloader;
                             // logical resize/create and snapshot commands must not run there.
                             val isLogical = fastbootdSupported && isLogicalTarget
 
-                            // Prior to flashing any logical partition, pre-reset all logical partitions in this
-                            // script to 0 (and delete opposite slot partitions) to maximize contiguous super space,
-                            // matching Google AOSP fastboot AddResizeTasks behavior.
+                            // Prior to flashing any logical partition, pre-reset active-slot logical partitions
+                            // and remove opposite-slot + stale OPLUS my_* partitions to maximize contiguous super space.
                             if (isLogical && !logicalPartitionsPreResetDone) {
                                 logicalPartitionsPreResetDone = true
                                 val activeSlot = liveSlotCache
                                     ?: activeDevice.getVariable("current-slot")?.lowercase()?.takeIf { it == "a" || it == "b" }
                                     ?: "a"
-                                val oppSlot = if (activeSlot == "a") "b" else "a"
-
-                                activeDevice.sendCommand("snapshot-update:cancel")
-
-                                for (stem in KNOWN_LOGICAL_STEMS) {
-                                    activeDevice.sendCommand("delete-logical-partition:${stem}_$oppSlot")
-                                }
-
-                                val scriptLogicalStems = tasks.asSequence()
-                                    .filter { it.type == TaskType.FLASH && (it.phase == FlashingPhase.LOGICAL_DYNAMIC || isLogicalPartitionTarget(it.partition.ifBlank { it.fileName })) }
-                                    .map { FlashScriptParser.normalizePartitionStem(it.partition.ifBlank { it.fileName }) }
-                                    .filter { it in KNOWN_LOGICAL_STEMS }
-                                    .distinct()
-                                    .toList()
-
-                                for (stem in scriptLogicalStems) {
-                                    val target = "${stem}_$activeSlot"
-                                    val r = activeDevice.sendCommand("resize-logical-partition:$target:0")
-                                    if (!r.isSuccess) {
-                                        val p = r.payload.lowercase()
-                                        if (p.contains("not found") || p.contains("does not exist") || p.contains("no such")) {
-                                            activeDevice.sendCommand("create-logical-partition:$target:0")
-                                        }
-                                    }
-                                }
+                                liveSlotCache = activeSlot
+                                preResetLogicalPartitions(activeDevice, tasks, activeSlot, currentProbe)
                             }
 
                             addLog("Flashing $initialTarget...")
 
                             var targetPartitionSize = source.sizeBytes
+                            if (isMonolithicSuper && activeDevice.currentMode == FastbootMode.FASTBOOTD) {
+                                activeDevice.sendCommand("snapshot-update:cancel")
+                            }
                             if (isLogical) {
                                 activeDevice.sendCommand("snapshot-update:cancel")
 
@@ -468,62 +641,18 @@ class FlashExecutor(
                                 }
                                 targetPartitionSize = SparseChunkHelper.computeTargetPartitionSize(headerBytes, source.sizeBytes)
 
-                                var resizeResp = activeDevice.sendCommand("resize-logical-partition:$initialTarget:$targetPartitionSize")
+                                val resizeResp = resizeOrCreateLogicalPartition(
+                                    device = activeDevice,
+                                    partition = initialTarget,
+                                    targetSize = targetPartitionSize,
+                                    probe = currentProbe
+                                )
                                 if (!resizeResp.isSuccess) {
-                                    val payload = resizeResp.payload.lowercase()
-                                    if (payload.contains("lock") || payload.contains("not allowed")) {
-                                        task.status = TaskStatus.FAILED
-                                        task.errorMessage = resizeResp.payload
-                                        addLog("✗ Failed $initialTarget: ${resizeResp.payload}")
-                                        success = false
-                                        break
-                                    } else if (payload.contains("not found") ||
-                                               payload.contains("does not exist") ||
-                                               payload.contains("no such") ||
-                                               payload.contains("unknown partition") ||
-                                               payload.contains("failed to find")) {
-                                        var createResp = activeDevice.sendCommand("create-logical-partition:$initialTarget:$targetPartitionSize")
-                                        if (!createResp.isSuccess) {
-                                            val cPayload = createResp.payload.lowercase()
-                                            if (cPayload.contains("no space") || cPayload.contains("not enough space")) {
-                                                val oppSlot = if (initialTarget.endsWith("_a")) "b" else "a"
-                                                for (stem in KNOWN_LOGICAL_STEMS) {
-                                                    activeDevice.sendCommand("delete-logical-partition:${stem}_$oppSlot")
-                                                }
-                                                createResp = activeDevice.sendCommand("create-logical-partition:$initialTarget:$targetPartitionSize")
-                                            }
-                                        }
-                                        if (!createResp.isSuccess) {
-                                            task.status = TaskStatus.FAILED
-                                            task.errorMessage = createResp.payload
-                                            addLog("✗ Failed $initialTarget: ${createResp.payload}")
-                                            success = false
-                                            break
-                                        }
-                                    } else if (payload.contains("no space") || payload.contains("not enough space")) {
-                                        val oppSlot = if (initialTarget.endsWith("_a")) "b" else "a"
-                                        for (stem in KNOWN_LOGICAL_STEMS) {
-                                            activeDevice.sendCommand("delete-logical-partition:${stem}_$oppSlot")
-                                        }
-                                        resizeResp = activeDevice.sendCommand("resize-logical-partition:$initialTarget:$targetPartitionSize")
-                                        if (!resizeResp.isSuccess) {
-                                            activeDevice.sendCommand("delete-logical-partition:$initialTarget")
-                                            resizeResp = activeDevice.sendCommand("create-logical-partition:$initialTarget:$targetPartitionSize")
-                                        }
-                                        if (!resizeResp.isSuccess) {
-                                            task.status = TaskStatus.FAILED
-                                            task.errorMessage = resizeResp.payload
-                                            addLog("✗ Failed $initialTarget: ${resizeResp.payload}")
-                                            success = false
-                                            break
-                                        }
-                                    } else {
-                                        task.status = TaskStatus.FAILED
-                                        task.errorMessage = resizeResp.payload
-                                        addLog("✗ Failed $initialTarget: ${resizeResp.payload}")
-                                        success = false
-                                        break
-                                    }
+                                    task.status = TaskStatus.FAILED
+                                    task.errorMessage = resizeResp.payload
+                                    addLog("✗ Failed $initialTarget: ${resizeResp.payload}")
+                                    success = false
+                                    break
                                 }
                             }
 
@@ -532,6 +661,31 @@ class FlashExecutor(
                             var lastProgressEmitMs = 0L
                             var currentSpeed = 0.0
                             val flashInfos = mutableListOf<String>()
+
+                            val onTransferProgress: (Long, Long) -> Unit = { sent, total ->
+                                val now = System.currentTimeMillis()
+                                val elapsedSec = (now - lastTime) / 1000.0
+                                if (elapsedSec >= 0.4) {
+                                    val bytesDelta = sent - lastBytes
+                                    if (bytesDelta >= 0) {
+                                        currentSpeed = (bytesDelta / (1024.0 * 1024.0)) / elapsedSec
+                                    }
+                                    lastBytes = sent
+                                    lastTime = now
+                                }
+
+                                val percent = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else 0
+                                if (percent >= 100 || sent >= total || now - lastProgressEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
+                                    lastProgressEmitMs = now
+                                    _progressFlow.value = _progressFlow.value.copy(
+                                        stepPercent = percent,
+                                        overallPercent = (((index * 100) + percent) / tasks.size).coerceIn(0, 99),
+                                        bytesTransferred = sent,
+                                        totalBytes = total,
+                                        transferSpeedMbPerSec = currentSpeed
+                                    )
+                                }
+                            }
 
                             val effectiveOpenStream = FlashScriptParser.wrapStreamWithAvbPatch(
                                 openStream = source.openStream,
@@ -543,65 +697,69 @@ class FlashExecutor(
                                 partition = initialTarget,
                                 totalBytes = source.sizeBytes,
                                 openStream = effectiveOpenStream,
-                                progressCallback = { sent, total ->
-                                    val now = System.currentTimeMillis()
-                                    val elapsedSec = (now - lastTime) / 1000.0
-                                    if (elapsedSec >= 0.4) {
-                                        val bytesDelta = sent - lastBytes
-                                        if (bytesDelta >= 0) {
-                                            currentSpeed = (bytesDelta / (1024.0 * 1024.0)) / elapsedSec
-                                        }
-                                        lastBytes = sent
-                                        lastTime = now
-                                    }
-
-                                    val percent = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else 0
-                                    if (percent >= 100 || sent >= total || now - lastProgressEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
-                                        lastProgressEmitMs = now
-                                        _progressFlow.value = _progressFlow.value.copy(
-                                            stepPercent = percent,
-                                            overallPercent = (((index * 100) + percent) / tasks.size).coerceIn(0, 99),
-                                            bytesTransferred = sent,
-                                            totalBytes = total,
-                                            transferSpeedMbPerSec = currentSpeed
-                                        )
-                                    }
-                                },
+                                progressCallback = onTransferProgress,
                                 infoCallback = { info ->
                                     if (info.isNotBlank()) flashInfos.add(info.trim())
                                 }
                             )
 
-                            // Preloader multi-target retry
+                            // Preloader multi-target retry (covers slotted preloader_a/_b and unslotted preloader/preloader_raw)
                             if (!resp.isSuccess && isPreloader) {
-                                val altPartitions = listOf("preloader_a", "preloader", "preloader1", "preloader_raw").filter { it != initialTarget }
+                                val altPartitions = listOf(
+                                    "preloader_${liveSlotCache ?: "a"}",
+                                    "preloader",
+                                    "preloader_raw",
+                                    "preloader1",
+                                    "preloader_a",
+                                    "preloader_b"
+                                ).distinct().filter { it != initialTarget }
                                 for (alt in altPartitions) {
-                                    val altSource = resolveFileSource(task.fileName, alt, task.fileUri)
-                                        ?: resolveFileSource(task.fileName, task.partition, task.fileUri)
-                                    val altStream = altSource?.openStream?.invoke()
-                                    if (altSource != null && altStream != null) {
-                                        var lastAltEmitMs = 0L
+                                    val altStream = effectiveOpenStream()
+                                    if (altStream != null) {
                                         resp = altStream.use { stream ->
                                             activeDevice.flashPartition(
                                                 partition = alt,
                                                 stream = stream,
-                                                totalBytes = altSource.sizeBytes,
-                                                progressCallback = { sent, total ->
-                                                    val percent = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else 0
-                                                    val now = System.currentTimeMillis()
-                                                    if (percent >= 100 || sent >= total || now - lastAltEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
-                                                        lastAltEmitMs = now
-                                                        _progressFlow.value = _progressFlow.value.copy(
-                                                            stepPercent = percent,
-                                                            overallPercent = (((index * 100) + percent) / tasks.size).coerceIn(0, 99),
-                                                            bytesTransferred = sent,
-                                                            totalBytes = total
-                                                        )
-                                                    }
-                                                }
+                                                totalBytes = source.sizeBytes,
+                                                progressCallback = onTransferProgress
                                             )
                                         }
-                                        if (resp.isSuccess) break
+                                        if (resp.isSuccess) {
+                                            initialTarget = alt
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Physical partition unslotted fallback when bootloader didn't answer has-slot
+                            if (!resp.isSuccess && !isLogical && !isPreloader && !isMonolithicSuper &&
+                                (initialTarget.endsWith("_a") || initialTarget.endsWith("_b"))
+                            ) {
+                                val errLow = resp.payload.lowercase()
+                                val missingSlotTarget = errLow.contains("not found") ||
+                                    errLow.contains("does not exist") ||
+                                    errLow.contains("no such") ||
+                                    errLow.contains("partition table")
+                                if (missingSlotTarget && currentProbe.hasSlot(stem) == null) {
+                                    if (stem in flashedUnslottedStems) {
+                                        task.status = TaskStatus.SKIPPED
+                                        task.errorMessage = "Already flashed unslotted $stem"
+                                        addLog("Skipping duplicate slot flash for unslotted $stem")
+                                        continue
+                                    }
+                                    addLog("Retrying unslotted $stem...")
+                                    resp = activeDevice.flashPartitionChunked(
+                                        partition = stem,
+                                        totalBytes = source.sizeBytes,
+                                        openStream = effectiveOpenStream,
+                                        progressCallback = onTransferProgress,
+                                        infoCallback = { info ->
+                                            if (info.isNotBlank()) flashInfos.add(info.trim())
+                                        }
+                                    )
+                                    if (resp.isSuccess) {
+                                        initialTarget = stem
                                     }
                                 }
                             }
@@ -613,9 +771,7 @@ class FlashExecutor(
                             )
                             if (noSpaceFailure) {
                                 val oppSlot = if (initialTarget.endsWith("_a")) "b" else "a"
-                                for (stem in listOf("product", "system_ext", "system", "vendor", "vendor_dlkm", "odm_dlkm", "odm")) {
-                                    activeDevice.sendCommand("delete-logical-partition:${stem}_$oppSlot")
-                                }
+                                deleteOppositeSlotLogicalPartitions(activeDevice, oppSlot, currentProbe)
                                 activeDevice.sendCommand("resize-logical-partition:$initialTarget:$targetPartitionSize")
                                 delay(180)
                             }
@@ -631,24 +787,11 @@ class FlashExecutor(
                                 val errDetail = resp.payload.ifBlank { resp.type.name }
                                 addLog("Retrying $initialTarget ($errDetail)...")
                                 delay(400)
-                                var lastRetryEmitMs = 0L
                                 resp = activeDevice.flashPartitionChunked(
                                     partition = initialTarget,
                                     totalBytes = source.sizeBytes,
                                     openStream = effectiveOpenStream,
-                                    progressCallback = { sent, total ->
-                                        val percent = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else 0
-                                        val now = System.currentTimeMillis()
-                                        if (percent >= 100 || sent >= total || now - lastRetryEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
-                                            lastRetryEmitMs = now
-                                            _progressFlow.value = _progressFlow.value.copy(
-                                                stepPercent = percent,
-                                                overallPercent = (((index * 100) + percent) / tasks.size).coerceIn(0, 99),
-                                                bytesTransferred = sent,
-                                                totalBytes = total
-                                            )
-                                        }
-                                    },
+                                    progressCallback = onTransferProgress,
                                     infoCallback = { info ->
                                         if (info.isNotBlank()) flashInfos.add(info.trim())
                                     }
@@ -686,6 +829,9 @@ class FlashExecutor(
                                     break
                                 }
                             } else {
+                                if (!initialTarget.endsWith("_a") && !initialTarget.endsWith("_b") && !isLogical && !isMonolithicSuper) {
+                                    flashedUnslottedStems.add(stem)
+                                }
                                 task.status = TaskStatus.COMPLETED
                                 addLog("✓ Flashed $initialTarget")
                                 val settleDelay = if (source.sizeBytes >= 32 * 1024 * 1024L) 100L else 30L
@@ -725,6 +871,10 @@ class FlashExecutor(
                             if (!fastbootdSupported) {
                                 task.status = TaskStatus.SKIPPED
                                 addLog("Skipping Fastbootd reboot (device already in bootloader)")
+                            } else if (activeDevice.currentMode == FastbootMode.FASTBOOTD) {
+                                currentProbe = FastbootCapabilities.probeDevice(activeDevice)
+                                task.status = TaskStatus.COMPLETED
+                                addLog("✓ Already in Fastbootd")
                             } else {
                                 addLog("Rebooting to Fastbootd...")
                                 activeDevice.reboot("fastboot")
@@ -751,6 +901,7 @@ class FlashExecutor(
                                         break
                                     }
                                     activeDevice = reconnectedDevice
+                                    currentProbe = FastbootCapabilities.probeDevice(activeDevice)
                                     fdInfo.currentSlot.takeIf { it.equals("a", true) || it.equals("b", true) }?.let {
                                         liveSlotCache = it.lowercase()
                                     }
@@ -787,6 +938,7 @@ class FlashExecutor(
 
                                 if (reconnectedDevice != null) {
                                     activeDevice = reconnectedDevice
+                                    currentProbe = FastbootCapabilities.probeDevice(activeDevice)
                                     task.status = TaskStatus.COMPLETED
                                     addLog("✓ Connected to Bootloader")
                                 } else {
