@@ -49,6 +49,8 @@ interface FastbootDevice {
 
     suspend fun getVariable(name: String): String?
 
+    suspend fun getAllVariables(): Map<String, String> = emptyMap()
+
     suspend fun fetchDeviceInfo(): DeviceInfo
 
     fun close()

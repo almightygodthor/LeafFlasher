@@ -340,10 +340,13 @@ class FastbootUsbDevice(
         val queriedLimit = (cachedDeviceInfo?.maxDownloadSize?.takeIf { it > 0 }
             ?: parseHexOrDec(try { getVariable("max-download-size") } catch (_: Exception) { null }))
 
-        // Respect the hardware buffer limit (up to 1GB safe upper bound for USB), or default to 255MB
-        // (matching AOSP fastbootd kMaxDownloadSizeDefault = 0x10000000 / 256MB)
+        // Respect the hardware buffer limit (including MTK bootloaders < 64MB such as 16MB/32MB),
+        // capped at 1GB safe upper bound for USB, or default to 255MB when unreported.
         val maxChunkLimit = when {
-            queriedLimit in (64 * 1024 * 1024L)..(1024 * 1024 * 1024L) -> queriedLimit - (1024 * 1024L) // 1MB safety margin
+            queriedLimit in (4 * 1024 * 1024L)..(1024 * 1024 * 1024L) ->
+                (queriedLimit - minOf(1024 * 1024L, queriedLimit / 8L)).coerceAtLeast(1024 * 1024L)
+            queriedLimit in (512 * 1024L) until (4 * 1024 * 1024L) ->
+                (queriedLimit - 64 * 1024L).coerceAtLeast(256 * 1024L)
             queriedLimit > 1024 * 1024 * 1024L -> 1024 * 1024 * 1024L
             else -> 255 * 1024 * 1024L // Safe default: 255MB (never exceed 256MB buffer)
         }
@@ -762,6 +765,25 @@ class FastbootUsbDevice(
         if (resp.isSuccess) resp.payload else null
     }
 
+    override suspend fun getAllVariables(): Map<String, String> = withContext(Dispatchers.IO) {
+        val vars = LinkedHashMap<String, String>()
+        val resp = try {
+            sendCommand("${FastbootConstants.CMD_GETVAR}all", 6000) { infoLine ->
+                OplusMtkProfile.parseGetvarAllLine(infoLine)?.let { (k, v) ->
+                    vars[k] = v
+                }
+            }
+        } catch (_: Exception) {
+            return@withContext emptyMap()
+        }
+        if (resp.isSuccess && resp.payload.isNotBlank()) {
+            OplusMtkProfile.parseGetvarAllLine(resp.payload)?.let { (k, v) ->
+                vars.putIfAbsent(k, v)
+            }
+        }
+        vars
+    }
+
     override suspend fun fetchDeviceInfo(): DeviceInfo = withContext(Dispatchers.IO) {
         var protocolReplied = false
 
@@ -791,12 +813,32 @@ class FastbootUsbDevice(
             return@withContext unverified
         }
 
-        val currentSlot = queryVar("current-slot") ?: "none"
-        val slotCountStr = queryVar("slot-count")
-        val maxDownloadSizeStr = queryVar("max-download-size")
+        val allVars = try { getAllVariables() } catch (_: Exception) { emptyMap() }
+
+        val currentSlot = (queryVar("current-slot") ?: allVars["current-slot"]) ?: "none"
+        val slotCountStr = queryVar("slot-count") ?: allVars["slot-count"]
+        val maxDownloadSizeStr = queryVar("max-download-size") ?: allVars["max-download-size"]
+        val superName = allVars["super-partition-name"]
+            ?: queryVar("super-partition-name")
+            ?: ""
+        val hardwarePlatform = allVars["platform"]
+            ?: allVars["hardware"]
+            ?: allVars["hw-revision"]
+            ?: queryVar("platform")
+            ?: queryVar("hw-revision")
+            ?: ""
+        val unlockedRaw = allVars["unlocked"] ?: queryVar("unlocked")
+        val isUnlocked = when {
+            unlockedRaw.equals("yes", ignoreCase = true) || unlockedRaw.equals("true", ignoreCase = true) -> true
+            unlockedRaw.equals("no", ignoreCase = true) || unlockedRaw.equals("false", ignoreCase = true) -> false
+            else -> null
+        }
 
         val info = DeviceInfo(
-            productName = product?.takeIf { it.isNotBlank() } ?: "Fastboot Device",
+            productName = product?.takeIf { it.isNotBlank() }
+                ?: allVars["product"]?.takeIf { it.isNotBlank() }
+                ?: allVars["variant"]?.takeIf { it.isNotBlank() }
+                ?: "Fastboot Device",
             bootloaderVersion = version?.takeIf { it.isNotBlank() } ?: "Bootloader",
             currentSlot = currentSlot,
             slotCount = slotCountStr?.toIntOrNull() ?: 1,
@@ -804,7 +846,11 @@ class FastbootUsbDevice(
             isAdbMode = false,
             maxDownloadSize = parseHexOrDec(maxDownloadSizeStr),
             serialNumber = serialNumber,
-            isVerifiedFastboot = true
+            isVerifiedFastboot = true,
+            hardwarePlatform = hardwarePlatform.trim(),
+            superPartitionName = superName.trim(),
+            isUnlocked = isUnlocked,
+            partitionVars = allVars
         )
         cachedDeviceInfo = info
         info

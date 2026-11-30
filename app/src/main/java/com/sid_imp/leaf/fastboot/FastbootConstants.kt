@@ -82,7 +82,11 @@ data class DeviceInfo(
     val serialNumber: String = "Unknown",
     val isVerifiedFastboot: Boolean = false,
     val adbSubMode: FastbootMode? = null,
-    val isAdbAuthorized: Boolean = false
+    val isAdbAuthorized: Boolean = false,
+    val hardwarePlatform: String = "",
+    val superPartitionName: String = "",
+    val isUnlocked: Boolean? = null,
+    val partitionVars: Map<String, String> = emptyMap()
 ) {
     val mode: FastbootMode
         get() = when {
